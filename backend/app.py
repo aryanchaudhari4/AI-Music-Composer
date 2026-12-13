@@ -1,3 +1,4 @@
+
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 from transformers import AutoProcessor, MusicgenForConditionalGeneration
@@ -6,6 +7,9 @@ import soundfile as sf
 import os
 import uuid
 import numpy as np
+import gc
+import threading
+import traceback
 
 # =========================================================
 # Flask App
@@ -14,74 +18,74 @@ import numpy as np
 app = Flask(__name__)
 CORS(app)
 
+# Limit incoming request size
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+
+# Prevent simultaneous MusicGen generation requests
+generation_lock = threading.Lock()
+
 
 # =========================================================
-# Device
+# Device Configuration
 # =========================================================
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 print("\n" + "=" * 60)
-print("🎵 AI MUSIC COMPOSER")
+print("AI MUSIC COMPOSER - MuseAI")
 print("=" * 60)
 
-print(f"🖥️ Device: {DEVICE}")
+print(f"Device: {DEVICE}")
 
 if DEVICE == "cuda":
-    print(f"🚀 GPU: {torch.cuda.get_device_name(0)}")
-    print(f"🔥 CUDA: {torch.version.cuda}")
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(f"CUDA: {torch.version.cuda}")
+
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = True
 else:
-    print("⚠️ CUDA not detected. Using CPU.")
+    print("Using CPU")
 
 print("=" * 60)
 
 
 # =========================================================
-# Load MusicGen
+# Load MusicGen Model
 # =========================================================
 
-print("\n🎵 Loading MusicGen model...")
+print("\nLoading MusicGen model...")
 
-processor = AutoProcessor.from_pretrained(
-    "facebook/musicgen-small"
-)
+MODEL_NAME = "facebook/musicgen-small"
+
+processor = AutoProcessor.from_pretrained(MODEL_NAME)
 
 if DEVICE == "cuda":
-
     model = MusicgenForConditionalGeneration.from_pretrained(
-        "facebook/musicgen-small",
-        torch_dtype=torch.float16
+        MODEL_NAME,
+        torch_dtype=torch.float16,
+        low_cpu_mem_usage=True
     )
-
 else:
-
     model = MusicgenForConditionalGeneration.from_pretrained(
-        "facebook/musicgen-small"
+        MODEL_NAME,
+        low_cpu_mem_usage=True
     )
 
 model = model.to(DEVICE)
 model.eval()
 
-print("✅ MusicGen model loaded!")
+print("MusicGen model loaded successfully!")
 
 
 # =========================================================
-# Output directory
+# Output Directory
 # =========================================================
 
-BASE_DIR = os.path.dirname(
-    os.path.abspath(__file__)
-)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-OUTPUT_DIR = os.path.join(
-    BASE_DIR,
-    "generated_music"
-)
+OUTPUT_DIR = os.path.join(BASE_DIR, "generated_music")
 
-os.makedirs(
-    OUTPUT_DIR,
-    exist_ok=True
-)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
 # =========================================================
@@ -91,33 +95,51 @@ os.makedirs(
 @app.route("/generate", methods=["POST"])
 def generate_music():
 
+    if not generation_lock.acquire(blocking=False):
+        return jsonify({
+            "success": False,
+            "error": "Music generation is already in progress. Please wait."
+        }), 429
+
+    inputs = None
+    audio_values = None
+    audio = None
+
     try:
 
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
 
-        prompt = data.get(
-            "prompt",
-            ""
-        ).strip()
+        prompt = data.get("prompt", "")
+
+        if not isinstance(prompt, str):
+            return jsonify({
+                "success": False,
+                "error": "Prompt must be text."
+            }), 400
+
+        prompt = prompt.strip()
 
         if not prompt:
-
             return jsonify({
                 "success": False,
                 "error": "Please provide a music prompt."
             }), 400
 
+        if len(prompt) > 500:
+            return jsonify({
+                "success": False,
+                "error": "Prompt must be under 500 characters."
+            }), 400
 
         print("\n" + "=" * 60)
-        print("🎶 GENERATING MUSIC")
+        print("GENERATING MUSIC")
         print("=" * 60)
 
-        print(f"📝 Prompt: {prompt}")
+        print(f"Prompt: {prompt}")
 
-
-        # =================================================
-        # Music Prompt Enhancement
-        # =================================================
+        # -------------------------------------------------
+        # Enhance Prompt
+        # -------------------------------------------------
 
         enhanced_prompt = (
             "A beautiful, melodic and emotionally expressive "
@@ -125,14 +147,12 @@ def generate_music():
             "Clear memorable melody, pleasant harmony, "
             "smooth transitions, balanced instrumentation, "
             "natural musical phrasing and polished production. "
-            "Make it pleasant and musical to listen to. "
             + prompt
         )
 
-
-        # =================================================
+        # -------------------------------------------------
         # Process Prompt
-        # =================================================
+        # -------------------------------------------------
 
         inputs = processor(
             text=[enhanced_prompt],
@@ -142,55 +162,66 @@ def generate_music():
 
         inputs = {
             key: value.to(DEVICE)
-            if hasattr(value, "to")
+            if isinstance(value, torch.Tensor)
             else value
             for key, value in inputs.items()
         }
 
+        # -------------------------------------------------
+        # GPU Memory Information
+        # -------------------------------------------------
 
-        # =================================================
-        # Generate
-        # =================================================
+        if DEVICE == "cuda":
 
-        print("🎼 Generating...")
+            torch.cuda.empty_cache()
 
-        with torch.no_grad():
+            allocated = torch.cuda.memory_allocated() / (1024 ** 3)
+            reserved = torch.cuda.memory_reserved() / (1024 ** 3)
+
+            print(f"GPU allocated memory: {allocated:.2f} GB")
+            print(f"GPU reserved memory: {reserved:.2f} GB")
+
+        # -------------------------------------------------
+        # Generate Audio
+        # -------------------------------------------------
+
+        print("Generating music...")
+
+        with torch.inference_mode():
 
             audio_values = model.generate(
                 **inputs,
 
-                # Generate enough audio,
-                # then precisely trim to 20 sec.
-                max_new_tokens=1000,
+                # Reduced generation workload
+                max_new_tokens=512,
 
                 do_sample=True,
 
-                guidance_scale=3.5,
+                guidance_scale=3.0,
 
-                temperature=0.95,
+                temperature=0.9,
 
-                top_k=250,
-
-                top_p=0.95
+                top_k=150
             )
 
+            if DEVICE == "cuda":
+                torch.cuda.synchronize()
 
-        # =================================================
-        # Get actual MusicGen sample rate
-        # =================================================
+        print("Generation completed!")
+
+        # -------------------------------------------------
+        # Sample Rate
+        # -------------------------------------------------
 
         SAMPLE_RATE = int(
             model.config.audio_encoder.sampling_rate
         )
 
-        print(
-            f"🎚️ Sample rate: {SAMPLE_RATE} Hz"
-        )
+        print(f"Sample rate: {SAMPLE_RATE} Hz")
 
-
-        # =================================================
-        # Convert audio to NumPy
-        # =================================================
+        # -------------------------------------------------
+        # Convert Audio to CPU NumPy
+        # -------------------------------------------------
 
         audio = (
             audio_values[0, 0]
@@ -199,20 +230,24 @@ def generate_music():
             .numpy()
         )
 
+        del audio_values
+        audio_values = None
 
-        original_duration = (
-            len(audio) / SAMPLE_RATE
-        )
+        del inputs
+        inputs = None
 
-        print(
-            f"📏 Generated duration: "
-            f"{original_duration:.3f} seconds"
-        )
+        gc.collect()
 
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
 
-        # =================================================
-        # EXACT 20 SECOND TARGET
-        # =================================================
+        original_duration = len(audio) / SAMPLE_RATE
+
+        print(f"Generated duration: {original_duration:.2f} seconds")
+
+        # -------------------------------------------------
+        # Exact 20 Second Audio
+        # -------------------------------------------------
 
         TARGET_DURATION = 20.0
 
@@ -220,33 +255,17 @@ def generate_music():
             TARGET_DURATION * SAMPLE_RATE
         )
 
-
-        # -------------------------------------------------
-        # Trim if longer
-        # -------------------------------------------------
-
         if len(audio) > TARGET_SAMPLES:
 
-            print(
-                "✂️ Trimming audio to exactly 20 seconds..."
-            )
+            print("Trimming audio to 20 seconds...")
 
             audio = audio[:TARGET_SAMPLES]
 
-
-        # -------------------------------------------------
-        # Pad if shorter
-        # -------------------------------------------------
-
         elif len(audio) < TARGET_SAMPLES:
 
-            print(
-                "➕ Generated audio is shorter than 20 sec."
-            )
+            print("Padding audio to 20 seconds...")
 
-            missing = (
-                TARGET_SAMPLES - len(audio)
-            )
+            missing = TARGET_SAMPLES - len(audio)
 
             audio = np.pad(
                 audio,
@@ -254,45 +273,23 @@ def generate_music():
                 mode="constant"
             )
 
-
-        # =================================================
+        # -------------------------------------------------
         # Normalize Audio
-        # =================================================
+        # -------------------------------------------------
 
-        max_value = np.max(
-            np.abs(audio)
-        )
+        max_value = np.max(np.abs(audio))
 
         if max_value > 0:
 
-            audio = (
-                audio / max_value
-            ) * 0.95
+            audio = (audio / max_value) * 0.95
 
+        audio = audio.astype(np.float32)
 
-        # =================================================
-        # FINAL SAFETY CHECK
-        # =================================================
+        # -------------------------------------------------
+        # Save WAV
+        # -------------------------------------------------
 
-        # Force exact number of samples again
-        audio = audio[:TARGET_SAMPLES]
-
-        if len(audio) < TARGET_SAMPLES:
-
-            audio = np.pad(
-                audio,
-                (0, TARGET_SAMPLES - len(audio)),
-                mode="constant"
-            )
-
-
-        # =================================================
-        # Create filename
-        # =================================================
-
-        file_id = str(
-            uuid.uuid4()
-        )[:8]
+        file_id = str(uuid.uuid4())[:8]
 
         filename = f"{file_id}.wav"
 
@@ -301,11 +298,6 @@ def generate_music():
             filename
         )
 
-
-        # =================================================
-        # Save WAV
-        # =================================================
-
         sf.write(
             file_path,
             audio,
@@ -313,74 +305,76 @@ def generate_music():
             subtype="PCM_16"
         )
 
-
-        # =================================================
-        # Verify saved WAV
-        # =================================================
+        # -------------------------------------------------
+        # Verify WAV
+        # -------------------------------------------------
 
         info = sf.info(file_path)
 
-        final_duration = (
-            info.frames / info.samplerate
-        )
+        final_duration = info.frames / info.samplerate
 
-
-        print(
-            f"✅ Final WAV duration: "
-            f"{final_duration:.6f} seconds"
-        )
-
-        print(
-            f"📁 Saved: {filename}"
-        )
+        print(f"Final duration: {final_duration:.2f} seconds")
+        print(f"Saved file: {filename}")
 
         print("=" * 60)
 
-
-        # =================================================
-        # Response
-        # =================================================
-
         return jsonify({
-
             "success": True,
-
-            "audio_url":
-                f"generated_music/{filename}",
-
-            "duration":
-                round(final_duration, 6),
-
-            "sample_rate":
-                SAMPLE_RATE,
-
-            "device":
-                DEVICE
-
+            "audio_url": f"generated_music/{filename}",
+            "duration": round(final_duration, 6),
+            "sample_rate": SAMPLE_RATE,
+            "device": DEVICE
         })
 
+    except torch.cuda.OutOfMemoryError:
+
+        print("\nGPU OUT OF MEMORY")
+
+        return jsonify({
+            "success": False,
+            "error": "GPU memory is insufficient. Close other GPU applications and try again."
+        }), 500
 
     except Exception as e:
 
-        print("\n❌ ERROR")
+        print("\nERROR DURING MUSIC GENERATION")
+
         print(str(e))
+        traceback.print_exc()
 
         return jsonify({
-
             "success": False,
-
             "error": str(e)
-
         }), 500
+
+    finally:
+
+        # -------------------------------------------------
+        # Memory Cleanup
+        # -------------------------------------------------
+
+        if audio_values is not None:
+            del audio_values
+
+        if inputs is not None:
+            del inputs
+
+        if audio is not None:
+            del audio
+
+        gc.collect()
+
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
+
+        generation_lock.release()
 
 
 # =========================================================
 # Serve Generated Audio
 # =========================================================
 
-@app.route(
-    "/generated_music/<path:filename>"
-)
+@app.route("/generated_music/<path:filename>")
 def serve_music(filename):
 
     return send_from_directory(
@@ -390,27 +384,47 @@ def serve_music(filename):
 
 
 # =========================================================
-# Home
+# Home Route
 # =========================================================
 
 @app.route("/")
 def home():
 
-    return "🎵 AI Music Composer Backend is Running!"
+    return "MuseAI Backend is Running Successfully!"
 
 
 # =========================================================
-# Start Server
+# Health Check
+# =========================================================
+
+@app.route("/health")
+def health():
+
+    return jsonify({
+        "status": "running",
+        "device": DEVICE,
+        "model": MODEL_NAME,
+        "gpu": (
+            torch.cuda.get_device_name(0)
+            if DEVICE == "cuda"
+            else "CPU"
+        )
+    })
+
+
+# =========================================================
+# Start Backend
 # =========================================================
 
 if __name__ == "__main__":
 
-    print("\n🚀 Starting backend...")
-    print("🌐 http://127.0.0.1:5000")
-    print("🎵 Ready!\n")
+    print("\nStarting MuseAI Backend...")
+    print("URL: http://127.0.0.1:5000")
+    print("Ready!")
 
     app.run(
         host="127.0.0.1",
         port=5000,
-        debug=False
+        debug=False,
+        threaded=True
     )
